@@ -12,6 +12,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT = path.join(__dirname, 'public');
@@ -22,7 +23,7 @@ const CANONICAL_HOST = (process.env.CANONICAL_HOST || '').toLowerCase();
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
-  '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.json': 'application/json', '.xml': 'application/xml; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
   '.webp': 'image/webp', '.gif': 'image/gif', '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8',
   '.woff2': 'font/woff2', '.woff': 'font/woff',
 };
@@ -58,16 +59,45 @@ function serveStatic(req, res, urlPath) {
     serveFile(req, res, file, st);
   });
 }
+// Text files (HTML, SVG, ...) are sent compressed; results are kept in memory per file version.
+const COMPRESSIBLE = new Set(['.html', '.css', '.js', '.json', '.svg', '.txt', '.xml']);
+const packed = new Map();
+function compressed(file, etag, enc) {
+  const key = file + etag + enc;
+  if (!packed.has(key)) {
+    const raw = fs.readFileSync(file);
+    packed.set(key, enc === 'br'
+      ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } })
+      : zlib.gzipSync(raw, { level: 9 }));
+  }
+  return packed.get(key);
+}
+function cacheFor(ext) {
+  if (ext === '.html') return 'no-cache';
+  if (ext === '.woff2' || ext === '.woff') return 'public, max-age=31536000, immutable';
+  return 'public, max-age=2592000'; // 30 days for images and icons
+}
 function serveFile(req, res, file, st) {
   st = st || fs.statSync(file);
   const ext = path.extname(file).toLowerCase();
   const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
   const headers = {
     'Content-Type': TYPES[ext] || 'application/octet-stream',
-    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=604800',
+    'Cache-Control': cacheFor(ext),
     ETag: etag,
   };
+  const zip = COMPRESSIBLE.has(ext);
+  if (zip) headers.Vary = 'Accept-Encoding';
   if (req.headers['if-none-match'] === etag) return send(res, 304, '', headers);
+  const accept = req.headers['accept-encoding'] || '';
+  const enc = !zip ? '' : /\bbr\b/.test(accept) ? 'br' : /\bgzip\b/.test(accept) ? 'gzip' : '';
+  if (enc) {
+    const body = compressed(file, etag, enc);
+    headers['Content-Encoding'] = enc;
+    headers['Content-Length'] = body.length;
+    res.writeHead(200, { ...SECURITY_HEADERS, ...headers });
+    return res.end(req.method === 'HEAD' ? undefined : body);
+  }
   headers['Content-Length'] = st.size;
   res.writeHead(200, { ...SECURITY_HEADERS, ...headers });
   if (req.method === 'HEAD') return res.end();
