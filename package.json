@@ -1,0 +1,9 @@
+{
+  "name": "hayden-lane-website",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Hayden Lane Drywall website (static site + form email)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" }
+}
